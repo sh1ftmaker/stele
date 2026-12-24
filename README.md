@@ -1,58 +1,84 @@
-# Stele
+<p align="center"><img src="docs/icon.png" width="128" alt=""></p>
+<h1 align="center">Stele</h1>
+<p align="center"><b>Play Windows games on your Mac.</b><br>Free. One line to install, one button to play.</p>
 
-A Mac launcher for Windows games and Steam. It carries its own Windows engine, built from the source code of
-CrossOver 26.3.0 (Wine 11), so nothing else has to be installed.
+<p align="center"><img src="docs/first-start.png" width="620" alt="Stele's first screen, with one big button: Install Steam"></p>
 
-## Using it
+## Install
 
-- **Steam games:** open Stele and press Play. New ones: Open Steam, install, and they show up in Stele.
-- **Anything else:** drag a game, its installer or its folder onto the window, or press Add a Game.
-- **Something looks wrong:** open the "..." menu under the game and choose "Doesn't work? Try another way".
-- **Something is stuck:** Stop Everything in the menu bar.
+You need a Mac with an Apple chip (M1 or newer) and macOS 26 or newer.
 
-Games, saves and settings live in `~/Library/Application Support/Stele`. Logs are in `~/Library/Logs/Stele`.
-Deleting Stele.app keeps them; deleting that first folder erases every installed game and its saves.
+**1.** Copy this line. The copy button is at its right end.
 
-## Mods
+```bash
+curl -fsSL https://github.com/sh1ftmaker/stele/releases/latest/download/install.sh | bash
+```
 
-Replacement DLLs beside a game (NovaFix, FF13Fix, ReShade and so on) are picked up by themselves on the next start.
+**2.** Open Terminal: press **⌘ Space**, type **Terminal**, press **Return**.
 
-NovaFix and Steam's overlay hook the same graphics calls and send each other round in circles until the game dies
-before its window opens. When a game uses NovaFix, Stele adds `addons/stele/novafix-overlay.asi` next to it, which
-keeps the two apart. The overlay has to stay on: most controllers only work through it. The source is in
-`mods/novafix-overlay`; run `build.sh` there after a change, then `package.sh`.
+**3.** Paste with **⌘ V** and press **Return**.
 
-## The icon
+Stele downloads (about 280 MB), goes into your Applications folder and opens by itself.
 
-`art/make-icon.sh` models and renders the emerald tablet with Blender and writes `art/Stele.icns`. The signs on it
-are an invented script. Small sizes use their own render with fewer, bigger signs.
+<details>
+<summary><b>Your Mac might ask you something on the way</b></summary>
 
-## The old name
+- **"Possible malware, Paste blocked."** macOS can show this for anything pasted into Terminal, because scammers use the same
+  trick. It's a good habit to check: the line should be exactly the one above, and [install.sh](install.sh) shows everything it does.
+  If you're happy with it, choose **Paste Anyway**.
+- **Rosetta.** Windows games need this free part from Apple. If your Mac doesn't have it yet, Apple asks you to agree to its
+  terms: type **A** and press **Return**.
 
-Stele was called Uncork until December 2026. On its first start it takes over that setup by renaming its folder. The
-engine still uses the old name inside (`uncork.patch`, the `UNCORK_...` settings), which nobody sees.
+</details>
 
-## Building it
+<details>
+<summary><b>Why Terminal, and not a normal download?</b></summary>
 
-    ./package.sh <engine folder> build
+macOS blocks downloaded apps whose maker doesn't pay for an Apple developer account, and Stele is a free hobby project without one.
+Installing it through Terminal avoids a string of warnings and trips to System Settings. Apple hasn't checked Stele, so you're
+trusting this project: all of its code is here for anyone to read.
 
-Only the launcher changed? Use the engine that is already there:
-`/Applications/Stele.app/Contents/Resources/engine`.
+</details>
 
-To rebuild the engine itself (needs `bison`, `mingw-w64` and `ccache` from Homebrew):
+## Your first game
 
-1. Unpack CodeWeavers' CrossOver 26.3.0 source and apply `engine/uncork.patch` in `sources/wine` with `patch -p1`.
-2. `engine/configure-engine.sh <work folder>`, then `make` in its `build` folder.
-3. `engine/assemble-engine.sh` puts the engine folder together.
+1. Press **Install Steam**. It takes a minute or two.
+2. Sign in to Steam, pick a game you own and click **Install**.
+3. Go back to Stele. The game is there by itself. Press **Play**.
 
-## What the patch changes
+**Not on Steam?** Drag the game, its installer or its folder onto the Stele window.
 
-- `ntdll` (loader): graphics layers per program, and a note of every running program for the launcher.
-- `ntdll` (threadpool): a pipe closed while still waiting no longer crashes the program (Bongo Cat).
-- `kernelbase`: keeps the graphics of Steam's browser in one process; separately it crashes.
-- `win32u`: hides a Vulkan feature that doesn't work here.
-- `wineboot`: programs don't start by themselves with Windows.
-- `dwmapi`, `winemac.drv`: see-through overlay windows, and clicks that pass through them (Bongo Cat).
+## If something goes wrong
 
-32-bit code must be built with `-msse2 -mfpmath=sse`, as `configure-engine.sh` does. Without it, games lag
-and their sound breaks up under Rosetta.
+| What you see | What to do |
+|---|---|
+| A game looks wrong or won't open | Click **…** under the game and choose **Doesn't work? Try another way**. |
+| Something is stuck | In the menu bar, choose **File > Stop Everything**. |
+| Stele itself won't open | Install it again with the same line. Your games stay. |
+| Still no luck | [Open an issue](https://github.com/sh1ftmaker/stele/issues) and say which game and which Mac. |
+
+**Will my game work?** Many do, but not all. Stele is new and has only been tried with a few games on one Mac. Online games
+with strict anti-cheat usually refuse to run on a Mac, whatever you use.
+
+## Update
+
+Paste the install line again. Your games, saves and settings stay.
+
+## Remove
+
+```bash
+curl -fsSL https://github.com/sh1ftmaker/stele/releases/latest/download/uninstall.sh | bash
+```
+
+Stele goes to the Trash. Your games and saves stay unless you say otherwise when it asks. They live in
+`~/Library/Application Support/Stele`.
+
+## Thanks to
+
+Stele stands on [CodeWeavers' CrossOver 26.3.0 source code](https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz)
+([all versions](https://www.codeweavers.com/crossover/source)), Wine, DXMT, DXVK, MoltenVK, GStreamer, Sikarugir's Mac builds and Apple's
+Game Porting Toolkit. [THIRD-PARTY.md](THIRD-PARTY.md) lists every part with its license and source code. If you'd like support
+and years of testing, [buy CrossOver](https://www.codeweavers.com/crossover): it funds the people behind most of this.
+
+Stele isn't made or endorsed by CodeWeavers, Valve or Apple. Its own code is under the [MIT License](LICENSE). To build it
+yourself, see [docs/BUILDING.md](docs/BUILDING.md).

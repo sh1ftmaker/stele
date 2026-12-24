@@ -12,6 +12,9 @@ mkdir -p "$out"; work="$(mktemp -d "$out/.building.XXXXXX")"; trap 'rm -rf "$wor
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -O -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library "$here"/Sources/*.swift -o "$app/Contents/MacOS/Stele"
 cp "$here/art/Stele.icns" "$here/mods/novafix-overlay/novafix-overlay.asi" "$app/Contents/Resources/"
+# the terms of everything inside travel with the app
+mkdir -p "$app/Contents/Resources/licenses"
+cp "$here/LICENSE" "$here/THIRD-PARTY.md" "$here"/licenses/*.txt "$app/Contents/Resources/licenses/"
 # cp -c makes instant copy-on-write clones on APFS
 cp -c -R "$engine" "$app/Contents/Resources/engine"
 cat > "$app/Contents/Info.plist" <<PLIST

@@ -1,0 +1,562 @@
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -68,8 +68,23 @@
+  */
+ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
+ {
+-    FIXME("(%p, %p) stub\n", hwnd, margins);
++    BOOL glass;
+ 
++    TRACE("(%p, %p)\n", hwnd, margins);
++
++    if (!margins) return E_INVALIDARG;
++    if (!IsWindow(hwnd)) return E_HANDLE;
++
++    /* A negative margin turns the whole window into a "sheet of glass": the desktop shows
++     * wherever the window has no alpha. The display driver looks for this property. */
++    glass = margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 ||
++            margins->cyTopHeight < 0 || margins->cyBottomHeight < 0;
++
++    if (glass == !!GetPropW(hwnd, L"__wine_dwm_glass")) return S_OK;
++    if (glass) SetPropW(hwnd, L"__wine_dwm_glass", (HANDLE)1);
++    else RemovePropW(hwnd, L"__wine_dwm_glass");
++    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
++                 SWP_NOOWNERZORDER | SWP_NOSENDCHANGING | SWP_FRAMECHANGED);
+     return S_OK;
+ }
+ 
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -497,6 +497,26 @@
+     RtlFreeHeap( GetProcessHeap(), 0, cur_dirW );
+     RtlFreeUnicodeString( &desktopW );
+     RtlFreeUnicodeString( &titleW );
++    return ret;
++}
++
++/***********************************************************************
++ *           uncork_extra_arguments
++ *
++ * Uncork: Steam's built-in browser crashes when its graphics run in a separate process.
++ * Returns a new command line that keeps them together, or NULL when nothing is needed.
++ */
++static WCHAR *uncork_extra_arguments( const WCHAR *app_name, const WCHAR *cmdline )
++{
++    static const WCHAR helperW[] = L"\\steamwebhelper.exe", extraW[] = L" --in-process-gpu";
++    size_t len = lstrlenW( app_name ), helper_len = ARRAY_SIZE(helperW) - 1;
++    WCHAR *ret;
++
++    if (len < helper_len || wcsicmp( app_name + len - helper_len, helperW )) return NULL;
++    if (wcsstr( cmdline, L"--type=" ) || wcsstr( cmdline, extraW + 1 )) return NULL;
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, lstrlenW( cmdline ) * sizeof(WCHAR) + sizeof(extraW) ))) return NULL;
++    lstrcpyW( ret, cmdline );
++    lstrcatW( ret, extraW );
+     return ret;
+ }
+ 
+@@ -543,6 +563,12 @@
+     {
+         if (!(tidy_cmdline = get_file_name( cmd_line, name, ARRAY_SIZE(name) ))) return FALSE;
+         app_name = name;
++    }
++
++    if ((p = uncork_extra_arguments( app_name, tidy_cmdline )))
++    {
++        if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );
++        tidy_cmdline = p;
+     }
+ 
+     /* CW Hack 24938 */
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -205,6 +205,9 @@
+             unsigned int    pending_count, skipped_count, completion_count, completion_max;
+             BOOL            shutting_down;
+             struct io_completion *completions;
++            /* locked via ioqueue.cs; an object that is in the list holds a reference */
++            struct list     io_entry;
++            ULONG_PTR       key;
+         } io;
+     } u;
+ };
+@@ -307,10 +310,13 @@
+     BOOL                    thread_running;
+     HANDLE                  port;
+     RTL_CONDITION_VARIABLE  update_event;
++    struct list             objects;
++    ULONG_PTR               last_key;
+ }
+ ioqueue =
+ {
+     .cs = { &ioqueue_debug, -1, 0, 0, 0, 0 },
++    .objects = LIST_INIT( ioqueue.objects ),
+ };
+ 
+ static RTL_CRITICAL_SECTION_DEBUG ioqueue_debug =
+@@ -1532,6 +1538,7 @@
+     struct threadpool_object *io;
+     IO_STATUS_BLOCK iosb;
+     ULONG_PTR key, value;
++    struct threadpool_object *entry;
+     BOOL destroy, skip;
+     NTSTATUS status;
+ 
+@@ -1548,8 +1555,17 @@
+         RtlEnterCriticalSection( &ioqueue.cs );
+ 
+         destroy = skip = FALSE;
+-        io = (struct threadpool_object *)key;
+ 
++        /* A completion can arrive after its object is gone, when the program cancelled the
++         * operation with TpCancelAsyncIoOperation while it was still pending. Look it up. */
++        io = NULL;
++        LIST_FOR_EACH_ENTRY( entry, &ioqueue.objects, struct threadpool_object, u.io.io_entry )
++        {
++            if (entry->u.io.key != key) continue;
++            io = entry;
++            break;
++        }
++
+         TRACE( "io %p, iosb.Status %#lx.\n", io, iosb.Status );
+ 
+         if (io && (io->shutdown || io->u.io.shutting_down))
+@@ -1571,6 +1587,7 @@
+ 
+         if (destroy)
+         {
++            list_remove( &io->u.io.io_entry );
+             --ioqueue.objcount;
+             TRACE( "Releasing io %p.\n", io );
+             io->shutdown = TRUE;
+@@ -1655,13 +1672,15 @@
+         IO_STATUS_BLOCK iosb;
+ 
+         info.CompletionPort = ioqueue.port;
+-        info.CompletionKey = (ULONG_PTR)io;
++        if (!++ioqueue.last_key) ++ioqueue.last_key;
++        info.CompletionKey = io->u.io.key = ioqueue.last_key;
+ 
+         status = NtSetInformationFile( file, &iosb, &info, sizeof(info), FileCompletionInformation );
+     }
+ 
+     if (status == STATUS_SUCCESS)
+     {
++        list_add_tail( &ioqueue.objects, &io->u.io.io_entry );
+         if (!ioqueue.objcount++)
+             RtlWakeConditionVariable( &ioqueue.update_event );
+     }
+@@ -2093,18 +2112,32 @@
+     RtlLeaveCriticalSection( &pool->cs );
+ }
+ 
+-static void tp_ioqueue_unlock( struct threadpool_object *io )
++/* Returns TRUE if the caller now owns the reference that the queue held. The caller
++ * must hold a reference of its own. */
++static BOOL tp_ioqueue_unlock( struct threadpool_object *io )
+ {
++    struct threadpool_object *entry;
++    BOOL found = FALSE;
++
+     assert( io->type == TP_OBJECT_TYPE_IO );
+ 
+     RtlEnterCriticalSection( &ioqueue.cs );
+ 
+-    assert(ioqueue.objcount);
++    LIST_FOR_EACH_ENTRY( entry, &ioqueue.objects, struct threadpool_object, u.io.io_entry )
++    {
++        if ((found = (entry == io))) break;
++    }
+ 
+-    if (!io->shutdown && !--ioqueue.objcount)
+-        NtSetIoCompletion( ioqueue.port, 0, 0, STATUS_SUCCESS, 0 );
++    if (found)
++    {
++        list_remove( &io->u.io.io_entry );
++        io->shutdown = TRUE;
++        if (!--ioqueue.objcount)
++            NtSetIoCompletion( ioqueue.port, 0, 0, STATUS_SUCCESS, 0 );
++    }
+ 
+     RtlLeaveCriticalSection( &ioqueue.cs );
++    return found;
+ }
+ 
+ /***********************************************************************
+@@ -2118,8 +2151,7 @@
+         tp_timerqueue_unlock( object );
+     else if (object->type == TP_OBJECT_TYPE_WAIT)
+         tp_waitqueue_unlock( object );
+-    else if (object->type == TP_OBJECT_TYPE_IO)
+-        tp_ioqueue_unlock( object );
++    /* I/O objects stay in the queue until their pending operations are done. */
+ }
+ 
+ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
+@@ -2848,7 +2880,7 @@
+     {
+         tp_object_wait( object, TRUE );
+ 
+-        if (!object->shutdown)
++        if (object->type == TP_OBJECT_TYPE_IO ? tp_ioqueue_unlock( object ) : !object->shutdown)
+         {
+             /* Execute group cancellation callback if defined, and if this was actually a group cancel. */
+             if (cancel_pending && object->group_cancel_callback)
+@@ -2878,17 +2910,18 @@
+ 
+     TRACE( "%p\n", io );
+ 
++    InterlockedIncrement( &this->refcount );
++
+     RtlEnterCriticalSection( &this->pool->cs );
+     this->u.io.shutting_down = TRUE;
+     can_destroy = !this->u.io.pending_count && !this->u.io.skipped_count;
+     RtlLeaveCriticalSection( &this->pool->cs );
+ 
+-    if (can_destroy)
+-    {
+-        tp_object_prepare_shutdown( this );
+-        this->shutdown = TRUE;
++    /* The I/O completion thread may get there first. */
++    if (can_destroy && tp_ioqueue_unlock( this ))
+         tp_object_release( this );
+-    }
++
++    tp_object_release( this );
+ }
+ 
+ /***********************************************************************
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2214,6 +2214,85 @@
+ #endif
+ 
+ /***********************************************************************
++ *           uncork_apply_rules
++ *
++ * Uncork: per-program settings, so a game gets its own graphics layer even when
++ * another program (such as Steam) starts it.
++ *
++ * UNCORK_RULES names a UTF-8 text file. Each line is a tab-separated list: a lowercase
++ * piece of the program's Windows path ("*" matches everything), then NAME=value pairs.
++ * Every matching line is applied in order, so later lines win. The special name
++ * UNCORK_LAYERS holds colon-separated directories searched before the builtin dlls.
++ *
++ * UNCORK_RUNNING names a folder. Every process writes its program path to a file there named
++ * after its Unix pid, so the launcher knows for certain which programs are running.
++ */
++static void uncork_apply_rules(void)
++{
++    const char *file = getenv( "UNCORK_RULES" ), *running = getenv( "UNCORK_RUNNING" ), *layers;
++    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
++    char line[8192], *exe, *p, *field, *next;
++    const char **new_paths;
++    int len, count = 0, old = 0;
++    FILE *f;
++
++    if (!image->Buffer) return;
++
++    len = image->Length / sizeof(WCHAR);
++    if (!(exe = malloc( len * 3 + 1 ))) return;
++    len = ntdll_wcstoumbs( image->Buffer, len, exe, len * 3, FALSE );
++    if (len < 0) len = 0;
++    exe[len] = 0;
++    for (p = exe; *p; p++)
++    {
++        if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
++        else if (*p == '/') *p = '\\';
++    }
++
++    if (running && *running && snprintf( line, sizeof(line), "%s/%d", running, getpid() ) < sizeof(line) &&
++        (f = fopen( line, "w" )))
++    {
++        fputs( exe, f );
++        fclose( f );
++    }
++
++    if (!file || !(f = fopen( file, "r" ))) { free( exe ); return; }
++
++    while (fgets( line, sizeof(line), f ))
++    {
++        line[strcspn( line, "\r\n" )] = 0;
++        if (!line[0] || line[0] == '#') continue;
++        if ((next = strchr( line, '\t' ))) *next++ = 0;
++        if (strcmp( line, "*" ) && !strstr( exe, line )) continue;
++        while ((field = next))
++        {
++            if ((next = strchr( field, '\t' ))) *next++ = 0;
++            if (!(p = strchr( field, '=' )) || p == field) continue;
++            *p++ = 0;
++            if (*p) setenv( field, p, 1 );
++            else unsetenv( field );
++        }
++    }
++    fclose( f );
++    free( exe );
++
++    if (!(layers = getenv( "UNCORK_LAYERS" )) || !*layers) return;
++    while (dll_paths[old]) old++;
++    for (p = (char *)layers, count = 1; *p; p++) if (*p == ':') count++;
++    if (!(new_paths = malloc( (count + old + 1) * sizeof(*new_paths) ))) return;
++    count = 0;
++    p = strdup( layers );
++    for (field = strtok( p, ":" ); field; field = strtok( NULL, ":" ))
++    {
++        new_paths[count++] = strdup( field );
++        dll_path_maxlen = max( dll_path_maxlen, strlen(field) );
++    }
++    free( p );
++    memcpy( new_paths + count, dll_paths, (old + 1) * sizeof(*new_paths) );
++    dll_paths = new_paths;
++}
++
++/***********************************************************************
+  *           start_main_thread
+  */
+ static void start_main_thread(void)
+@@ -2242,6 +2321,8 @@
+      * localtime(), which is called a lot by system libraries. Make localtime() go away. */
+     hook(localtime, my_localtime);
+ #endif
++
++    uncork_apply_rules();
+ 
+     /* CW Hack 24067 */
+     {
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -542,6 +542,13 @@
+     extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
+                                               extensions.has_VK_KHR_external_semaphore_fd;
+ 
++#ifdef __APPLE__
++    /* Uncork: macOS never reports the last frame of a closing or hidden window as presented,
++     * so waiting for it hangs games on exit. Without these, callers wait on fences instead. */
++    extensions.has_VK_KHR_present_wait = 0;
++    extensions.has_VK_KHR_present_wait2 = 0;
++#endif
++
+     /* filter out unsupported client device extensions */
+ #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
+     ALL_VK_CLIENT_DEVICE_EXTS
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -54,6 +54,7 @@
+     BOOL shapeChangedSinceLastDraw;
+ 
+     BOOL usePerPixelAlpha;
++    BOOL glass;
+ 
+     NSUInteger lastModifierFlags;
+ 
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -411,6 +411,7 @@
+ @property (readonly, nonatomic) BOOL needsTransparency;
+ 
+ @property (nonatomic) BOOL usePerPixelAlpha;
++@property (nonatomic) BOOL glass;
+ 
+ @property (assign, nonatomic) void* himc;
+ @property (nonatomic) BOOL commandDone;
+@@ -475,6 +476,14 @@
+     }
+ 
+ @end
++
++
++static BOOL has_metal_descendant(NSView* view)
++{
++    for (NSView* child in [view subviews])
++        if ([child isKindOfClass:[WineMetalView class]] || has_metal_descendant(child)) return YES;
++    return NO;
++}
+ 
+ 
+ @implementation WineContentView
+@@ -541,7 +550,8 @@
+         if (image)
+         {
+             layer.position = surfaceRect.origin;
+-            layer.contents = (id)image;
++            /* The window surface has no usable alpha. Behind a see-through 3D view it would be a black box. */
++            layer.contents = window.glass && has_metal_descendant(self) ? nil : (id)image;
+             CFRelease(image);
+             [window windowDidDrawContent];
+ 
+@@ -956,6 +966,13 @@
+ 
+ @implementation WineMetalView
+ 
++    - (void) viewDidMoveToWindow
++    {
++        [super viewDidMoveToWindow];
++        if ([[self window] isKindOfClass:[WineWindow class]])
++            [(WineMetalLayer*)self.layer setGlass:((WineWindow*)[self window]).glass];
++    }
++
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
+     {
+         self = [super initWithFrame:frame];
+@@ -993,12 +1010,19 @@
+ 
+     - (BOOL) isOpaque
+     {
+-        return YES;
++        return ![[self window] isKindOfClass:[WineWindow class]] || !((WineWindow*)[self window]).glass;
+     }
+ 
+ @end
+ 
+ 
++static void set_metal_views_glass(NSView* view, BOOL glass)
++{
++    if ([view isKindOfClass:[WineMetalView class]]) [(WineMetalLayer*)view.layer setGlass:glass];
++    for (NSView* child in [view subviews]) set_metal_views_glass(child, glass);
++}
++
++
+ @implementation WineWindow
+ 
+     static WineWindow* causing_becomeKeyWindow;
+@@ -1006,7 +1030,7 @@
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+     @synthesize drawnSinceShown;
+     @synthesize shapeChangedSinceLastDraw;
+-    @synthesize usePerPixelAlpha;
++    @synthesize usePerPixelAlpha, glass;
+     @synthesize himc, commandDone;
+     @synthesize contentViewMaskLayer;
+ 
+@@ -1302,6 +1326,18 @@
+         self.disabled = state->disabled;
+         self.noForeground = state->no_foreground;
+ 
++        if (self.glass != state->glass)
++        {
++            self.glass = state->glass;
++            set_metal_views_glass(self.contentView, self.glass);
++            [self checkTransparency];
++            [self.contentView setNeedsDisplay:YES];
++            [self updateFullscreen];
++        }
++        /* Setting this at all changes how Cocoa treats clicks on clear pixels, so leave it alone until needed. */
++        if ([self ignoresMouseEvents] != state->click_through)
++            [self setIgnoresMouseEvents:state->click_through];
++
+         if (self.floating != state->floating)
+         {
+             self.floating = state->floating;
+@@ -1913,7 +1949,8 @@
+     - (void) updateFullscreen
+     {
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+-        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
++        /* A see-through overlay may cover the screen, but it isn't a full-screen game. */
++        BOOL nowFullscreen = !self.glass && !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
+ 
+         if (nowFullscreen != fullscreen)
+         {
+@@ -2062,7 +2099,7 @@
+     - (BOOL) needsTransparency
+     {
+         WineContentView *view = self.contentView;
+-        return self.contentView.layer.mask || [view hasShapeImage] || self.usePerPixelAlpha ||
++        return self.contentView.layer.mask || [view hasShapeImage] || self.usePerPixelAlpha || self.glass ||
+                 (gl_surface_mode == GL_SURFACE_BEHIND && [view hasGLDescendant]);
+     }
+ 
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -23,7 +23,14 @@
+ #import <QuartzCore/QuartzCore.h>
+ 
+ @interface WineMetalLayer : CAMetalLayer
++{
++    BOOL _glass;
++}
+ 
++/* Keeps the layer see-through, whatever the graphics library asks for. */
++- (void) setGlass:(BOOL)glass;
++
++
+ @end
+ 
+ #endif
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -37,6 +37,24 @@
+ 
+ @implementation WineMetalLayer
+ 
++    - (void) setGlass:(BOOL)glass
++    {
++        if (_glass == glass) return;
++        _glass = glass;
++        [super setOpaque:!glass];
++        [super setBackgroundColor:glass ? nil : CGColorGetConstantColor(kCGColorBlack)];
++    }
++
++    - (void) setOpaque:(BOOL)opaque
++    {
++        [super setOpaque:opaque && !_glass];
++    }
++
++    - (void) setBackgroundColor:(CGColorRef)color
++    {
++        [super setBackgroundColor:_glass ? nil : color];
++    }
++
+     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
+      * called for the corresponding client_surface.
+      */
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -511,6 +511,8 @@
+ };
+ 
+ struct macdrv_window_state {
++    unsigned int    glass:1;            /* the desktop shows where the client area has no alpha */
++    unsigned int    click_through:1;    /* mouse events go to whatever is behind the window */
+     unsigned int    disabled:1;
+     unsigned int    no_foreground:1;
+     unsigned int    floating:1;
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -155,6 +155,8 @@
+                                    DWORD style, DWORD ex_style,
+                                    struct macdrv_window_state* state)
+ {
++    static const WCHAR glassW[] = {'_','_','w','i','n','e','_','d','w','m','_','g','l','a','s','s',0};
++
+     memset(state, 0, sizeof(*state));
+     state->disabled = (style & WS_DISABLED) != 0;
+     state->no_foreground = !can_window_become_foreground(data->hwnd);
+@@ -167,6 +169,8 @@
+     state->minimized = (style & WS_MINIMIZE) != 0;
+     state->minimized_valid = state->minimized != data->minimized;
+     state->maximized = (style & WS_MAXIMIZE) != 0;
++    state->glass = (style & WS_CAPTION) != WS_CAPTION && NtUserGetProp(data->hwnd, glassW);
++    state->click_through = (ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+ }
+ 
+ 
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1972,9 +1972,14 @@
+ 
+     if (!init && !restart)
+     {
+-        ProcessRunKeys( HKEY_LOCAL_MACHINE, L"Run", FALSE, FALSE );
+-        ProcessRunKeys( HKEY_CURRENT_USER, L"Run", FALSE, FALSE );
+-        ProcessStartupItems();
++        /* Uncork: nothing opens by itself. Windows "starts" with every game here, so Steam and
++         * other stores would come along each time. RunOnce above still finishes installers. */
++        if (!getenv( "UNCORK_RULES" ))
++        {
++            ProcessRunKeys( HKEY_LOCAL_MACHINE, L"Run", FALSE, FALSE );
++            ProcessRunKeys( HKEY_CURRENT_USER, L"Run", FALSE, FALSE );
++            ProcessStartupItems();
++        }
+     }
+ 
+     WINE_TRACE("Operation done\n");

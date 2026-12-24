@@ -57,7 +57,7 @@ trusting this project: all of its code is here for anyone to read.
 | Stele itself won't open | Install it again with the same line. Your games stay. |
 | Still no luck | [Open an issue](https://github.com/sh1ftmaker/stele/issues) and say which game and which Mac. |
 
-**Will my game work?** Many do, but not all. Stele is new and has only been tried with a few games on one Mac. Online games
+**Will my game work?** Many should, but not all will. Stele is new and has only been tried with a few games on one Mac. Online games
 with strict anti-cheat usually refuse to run on a Mac, whatever you use.
 
 ## Update
